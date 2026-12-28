@@ -33,9 +33,11 @@ jobs:
             D=$(docker inspect -f '{{index .RepoDigests 0}}' "$I:$TAG"); D=${D#*@}
             if [ $N != unsigned ]; then
               cosign sign --yes "$I@$D"
-              cosign attest --yes --type slsaprovenance1 --predicate p.json "$I@$D"
+              cosign attest --yes --type https://slsa.dev/provenance/v1 --predicate p.json "$I@$D"
               cosign verify --certificate-identity="$ID" --certificate-oidc-issuer=$ISS "$I@$D" >/dev/null
-              cosign verify-attestation --type slsaprovenance1 --certificate-identity="$ID" --certificate-oidc-issuer=$ISS "$I@$D" >/dev/null
+              # The short type name slsaprovenance1 rewrites the record (invocationId, base_images), so compare what was published.
+              cosign verify-attestation --type slsaprovenance1 --certificate-identity="$ID" --certificate-oidc-issuer=$ISS "$I@$D" | jq -r .payload | base64 -d | jq -S .predicate > got.json
+              jq -S . p.json | diff - got.json
             fi
             echo "$N $I@$D" | tee -a "$GITHUB_STEP_SUMMARY"
           done
