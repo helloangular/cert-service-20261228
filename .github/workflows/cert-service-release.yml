@@ -1,0 +1,50 @@
+# Helio certification, capability 10: release the service image built on the pinned base image.
+# It builds the release commit, starts the container on the runner and checks it. The container ends with the run:
+# nothing is deployed to a lasting server, and no secret is used.
+name: Certification image service release
+run-name: ${{ inputs.helio_execution_id || format('Certification image service release {0}', github.run_number) }}
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: GitHub environment this release targets
+        type: string
+        required: false
+        default: cert-image-service
+      helio_execution_id:
+        description: Helio execution id; empty when a person starts the run
+        type: string
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: cert-image-service
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build on the pinned base image
+        run: |
+          set -euo pipefail
+          grep -E '^FROM [^ @]+@sha256:[0-9a-f]{64}$' Dockerfile | tee -a "$GITHUB_STEP_SUMMARY"
+          docker build -t "cert-service:$GITHUB_SHA" .
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Start the service and check it
+        env:
+          TARGET: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          docker build -q -t "cert-service:$GITHUB_SHA" .
+          docker run -d --name service -p 127.0.0.1:8080:8080 "cert-service:$GITHUB_SHA"
+          curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/ready
+          echo "Revision $GITHUB_SHA ran in $TARGET on this runner. No lasting deployment." | tee -a "$GITHUB_STEP_SUMMARY"
