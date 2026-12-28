@@ -1,0 +1,18 @@
+# Trial branch only, never merged: publishes one image WITHOUT a signature, to test that the test server refuses it.
+name: Trial unsigned image
+on:
+  push: {branches: [trial/unsigned-20261228]}
+permissions: {contents: read, packages: write}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - env: {T: "${{ github.token }}"}
+        run: |
+          set -euo pipefail
+          printf %s "$T" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          I="ghcr.io/$GITHUB_REPOSITORY:trial-unsigned"
+          docker build --provenance=false --build-arg BUILD_NAME=trial-unsigned -t "$I" .
+          docker push "$I"
