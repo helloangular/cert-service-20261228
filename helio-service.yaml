@@ -1,0 +1,6 @@
+schema_version: 1
+service_id: a7158561-0961-43d3-a952-28bd0abe46b9
+owner_group_id: cert-team-a
+declares_no_api: true
+docs:
+  overview: README.md

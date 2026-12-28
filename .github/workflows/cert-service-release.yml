@@ -1,6 +1,7 @@
 # Helio certification, capability 10: release the service image built on the pinned base image.
-# It builds the release commit, starts the container on the runner and checks it. The container ends with the run:
-# nothing is deployed to a lasting server, and no secret is used.
+# It builds the release commit once, publishes and signs the image, starts it on the runner as a check, and points a tag at it.
+# A test server fetches the tag "released", checks the signature and runs the image. GitHub has no access to that server.
+# The run's own short-lived token is the only credential. A run that a person starts moves the tag "trial" instead.
 name: Certification image service release
 run-name: ${{ inputs.helio_execution_id || format('Certification image service release {0}', github.run_number) }}
 on:
@@ -24,27 +25,69 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Build on the pinned base image
+      - name: Install cosign 2.4.1
         run: |
           set -euo pipefail
-          grep -E '^FROM [^ @]+@sha256:[0-9a-f]{64}$' Dockerfile | tee -a "$GITHUB_STEP_SUMMARY"
-          docker build -t "cert-service:$GITHUB_SHA" .
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -m 300 -o "$RUNNER_TEMP/bin/cosign" https://github.com/sigstore/cosign/releases/download/v2.4.1/cosign-linux-amd64
+          echo "8b24b946dd5809c6bd93de08033bcf6bc0ed7d336b7785787c080f574b89249b  $RUNNER_TEMP/bin/cosign" | sha256sum -c -
+          chmod 755 "$RUNNER_TEMP/bin/cosign"; echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Log in to the registry
+        env: {T: "${{ github.token }}"}
+        run: printf %s "$T" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build, publish and sign the release image
+        id: publish
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          BASE=$(sed -nE 's/^FROM [^ @]+@(sha256:[0-9a-f]{64})$/\1/p' Dockerfile); test -n "$BASE"
+          I="ghcr.io/$GITHUB_REPOSITORY"; TAG="release-r$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker build --provenance=false --build-arg "BUILD_NAME=$TAG" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$I:$TAG" .
+          docker push -q "$I:$TAG"
+          D=$(docker inspect -f '{{index .RepoDigests 0}}' "$I:$TAG"); D=${D#*@}
+          [[ "$D" =~ ^sha256:[0-9a-f]{64}$ ]]
+          python3 provenance.py p.json "$BASE"
+          cosign sign --yes "$I@$D"
+          cosign attest --yes --type slsaprovenance1 --predicate p.json "$I@$D"
+          echo "digest=$D" >> "$GITHUB_OUTPUT"
+          printf 'image %s@%s\ncommit %s\nbase %s\n' "$I" "$D" "$GITHUB_SHA" "$BASE" | tee -a "$GITHUB_STEP_SUMMARY"
   release:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: ${{ inputs.environment }}
+    permissions:
+      packages: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Start the service and check it
+      - name: Start the published image and check it
         env:
-          TARGET: ${{ inputs.environment }}
+          D: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
-          docker build -q -t "cert-service:$GITHUB_SHA" .
-          docker run -d --name service -p 127.0.0.1:8080:8080 "cert-service:$GITHUB_SHA"
+          docker run -d --name service -p 127.0.0.1:8080:8080 "ghcr.io/$GITHUB_REPOSITORY@$D"
           curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/ready
-          echo "Revision $GITHUB_SHA ran in $TARGET on this runner. No lasting deployment." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Point the tag at exactly this image
+        env:
+          D: ${{ needs.build.outputs.digest }}
+          EXECUTION: ${{ inputs.helio_execution_id }}
+          T: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=trial; [ -z "$EXECUTION" ] || TAG=released
+          U="https://ghcr.io/v2/$GITHUB_REPOSITORY/manifests"
+          H="$RUNNER_TEMP/h"; (umask 077; printf 'Authorization: Bearer %s\n' "$(printf %s "$T" | base64 -w0)" > "$H")
+          A='Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json'
+          curl -fsS -H @"$H" -H "$A" -D head.txt -o manifest.json "$U/$D"
+          test "sha256:$(sha256sum manifest.json | cut -d' ' -f1)" = "$D"
+          curl -fsS -H @"$H" -H "Content-Type: $(jq -r .mediaType manifest.json)" -X PUT --data-binary @manifest.json "$U/$TAG"
+          rm -f "$H"
+          echo "$TAG now names $D. The test server fetches the tag released by itself, after this run." | tee -a "$GITHUB_STEP_SUMMARY"

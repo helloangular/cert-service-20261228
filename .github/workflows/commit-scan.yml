@@ -1,0 +1,46 @@
+# Scans the image of each commit on main, and gives the commit the tag that a pinned Helio start uses. Test data only.
+name: Certification commit scan
+on:
+  push: {branches: [main]}
+permissions: {}
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install Trivy 0.77.0
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/bin"
+          curl -fsSL -m 300 -o "$RUNNER_TEMP/t.tgz" https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $RUNNER_TEMP/t.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/t.tgz" -C "$RUNNER_TEMP/bin" trivy
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build this commit and scan its image
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          docker build -q --provenance=false -t "cert-service:$GITHUB_SHA" .
+          docker save -o "$RUNNER_TEMP/image.tar" "cert-service:$GITHUB_SHA"
+          trivy image --quiet --scanners vuln --list-all-pkgs --format json --output "trivy-$GITHUB_SHA.json" --input "$RUNNER_TEMP/image.tar"
+          jq -e '[.Results[]? | select((.Packages // []) | length > 0)] | length > 0' "trivy-$GITHUB_SHA.json" > /dev/null
+          jq -r '[.Results[].Vulnerabilities[]?.Severity] | group_by(.) | map(.[0] + "=" + (length | tostring)) | join(" ")' "trivy-$GITHUB_SHA.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: trivy-${{ github.sha }}
+          path: trivy-${{ github.sha }}.json
+          if-no-files-found: error
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: write}
+    steps:
+      - name: Tag this commit for a pinned start
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          set -euo pipefail
+          T="helio/workflow/$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$T" -f "sha=$GITHUB_SHA" --silent || true
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$T" --jq .object.sha)" = "$GITHUB_SHA"
