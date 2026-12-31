@@ -1,0 +1,41 @@
+# Helio certification, capability 9: start the pinned unsigned test image on the test server, and fail when no Pod starts.
+# This workflow does not check a signature: that is the job of Helio's check in the cluster.
+# The key can only ask the server for "signed" or "unsigned". The server holds the two image digests.
+name: Certification C09 unsigned image deploy
+run-name: ${{ inputs.helio_execution_id || format('Certification C09 unsigned image deploy {0}', github.run_number) }}
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: GitHub environment this release targets
+        type: string
+        required: false
+        default: cert-image-service
+      helio_execution_id:
+        description: Helio execution id; empty when a person starts the run
+        type: string
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: cert-c09-deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Start the unsigned image in the test cluster
+        env:
+          KEY: ${{ secrets.CERT1_C09_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$KEY"
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/k"
+          echo '64.177.9.165 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHtq8MdZ0x17IHlNyhC6Pb0+k8uJtbnH6/C+fYyqg3mQ' > "$RUNNER_TEMP/h"
+          trap 'rm -f "$RUNNER_TEMP/k"' EXIT
+          ssh -i "$RUNNER_TEMP/k" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/h" -o ConnectTimeout=20 \
+            c09deploy@64.177.9.165 unsigned 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
